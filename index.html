@@ -246,7 +246,7 @@ body{background:#080d0b}
 const $=id=>document.getElementById(id);
 const TARIFF={base:4800,baseDistanceM:2000,distanceStepM:132,timeStepSec:33,stepFare:100,slowLimitKmh:15};
 let state={
- running:false,startedAt:0,elapsedMs:0,distanceM:0,speedKmh:0,lastFix:null,
+ running:false,startedAt:0,elapsedMs:0,distanceM:0,speedKmh:0,lastFix:null,gpsSpeedSamples:0,
  distanceRemainder:0,timeRemainder:0,meterDistanceM:0,fareSteps:0,baseFare:4800,extraFare:0,totalFare:4800,
  gpsAvailable:false,gpsEverFixed:false,lastGpsAt:0,watchId:null,timerId:null,lastTick:0,
  outtown:false,manualNight:false,manualGpsFallback:false,tripStartedAt:null
@@ -329,27 +329,37 @@ function onPosition(pos){
  const c=pos.coords, now=pos.timestamp||Date.now();
  if(c.accuracy>60){setMessage("GPS 정확도가 낮습니다. 시간요금 모드로 계산 중입니다.");return}
  const current={lat:c.latitude,lon:c.longitude,time:now};
- if(state.lastFix){
+ if(!state.lastFix){
+  // 첫 GPS 위치는 기준점으로만 사용하고 순간 속도값은 신뢰하지 않습니다.
+  state.speedKmh=0;
+  state.gpsSpeedSamples=0;
+ }else{
   const dt=(now-state.lastFix.time)/1000;
   const meters=haversine(state.lastFix.lat,state.lastFix.lon,current.lat,current.lon);
-  if(dt>0&&dt<20&&meters<250){
+  if(dt>=1&&dt<=10&&meters<100){
    const derived=meters/dt*3.6;
-   const raw=c.speed!=null&&Number.isFinite(c.speed)&&c.speed>=0?c.speed*3.6:derived;
-   state.speedKmh=Math.max(0,Math.min(180,raw));
-   state.distanceM+=meters;
-   // Distance tariff applies above 15 km/h.
-   // At or below 15 km/h, the meter uses the 33-second time tariff instead.
-   if(state.speedKmh>TARIFF.slowLimitKmh) addMeterProgress(meters,new Date(now));
-  }else if(dt>=20){state.speedKmh=0}
- }else{
-  state.speedKmh=c.speed!=null&&c.speed>=0?c.speed*3.6:0;
+   // 위치 간 거리/시간으로 계산한 속도만 사용해 첫 fix의 튐을 차단합니다.
+   if(Number.isFinite(derived)&&derived<=160){
+    const previous=state.speedKmh||0;
+    const target=(state.gpsSpeedSamples||0)===0?derived:previous+(derived-previous)*0.35;
+    const maxChange=20;
+    state.speedKmh=Math.max(0,Math.min(160,previous+Math.max(-maxChange,Math.min(maxChange,target-previous))));
+    state.gpsSpeedSamples=Math.min(10,(state.gpsSpeedSamples||0)+1);
+    state.distanceM+=meters;
+    // 기존 요금 분기 유지: 15km/h 초과는 거리요금, 이하는 tick()의 시간요금.
+    if(state.speedKmh>TARIFF.slowLimitKmh)addMeterProgress(meters,new Date(now));
+   }
+  }else if(dt>10){
+   state.speedKmh=0;
+   state.gpsSpeedSamples=0;
+  }
  }
  state.lastFix=current;state.gpsAvailable=true;state.gpsEverFixed=true;state.lastGpsAt=Date.now();
  setMessage("GPS 위치 수신 중 · 정확도 "+Math.round(c.accuracy)+"m");
  draw();
 }
 function onGpsError(err){
- state.gpsAvailable=false;state.speedKmh=0;state.lastFix=null;
+ state.gpsAvailable=false;state.speedKmh=0;state.lastFix=null;state.gpsSpeedSamples=0;state.gpsSpeedSamples=0;
  const reason=err&&err.code===1?"위치 권한이 거부됨":err&&err.code===2?"GPS 위치를 확인할 수 없음":"GPS 응답 시간 초과";
  setMessage(reason+" · 시간요금 모드로 계속 계산합니다.");
  draw();
@@ -379,7 +389,7 @@ function tick(){
 function start(){
  if(state.running)return;
  state.running=true;state.startedAt=Date.now();state.lastTick=Date.now();
- state.tripStartedAt=new Date();state.lastFix=null;state.gpsAvailable=false;
+ state.tripStartedAt=new Date();state.lastFix=null;state.gpsSpeedSamples=0;state.gpsAvailable=false;
  state.distanceM=0;state.distanceRemainder=0;state.timeRemainder=0;state.meterDistanceM=0;state.fareSteps=0;
  state.extraFare=0;state.baseFare=Math.round(TARIFF.base*(1+surchargeRate(state.tripStartedAt)));
  state.totalFare=state.baseFare;state.elapsedMs=0;
@@ -392,7 +402,7 @@ function stop(){
  if(!state.running)return;
  state.elapsedMs=currentElapsedMs();state.running=false;state.speedKmh=0;
  if(state.watchId!==null&&navigator.geolocation)navigator.geolocation.clearWatch(state.watchId);
- state.watchId=null;state.lastFix=null;
+ state.watchId=null;state.lastFix=null;state.gpsSpeedSamples=0;
  if(state.timerId!==null)clearInterval(state.timerId);state.timerId=null;
  const elapsed=timeText(state.elapsedMs);
  $("receiptText").innerHTML="총 요금 <b style='color:#a7f1d0;font-size:25px'>"+fmt(state.totalFare)+"원</b><br>주행거리 "+(state.distanceM/1000).toFixed(2)+"km<br>운행시간 "+elapsed+"<br>추가요금 "+fmt(state.extraFare)+"원";
