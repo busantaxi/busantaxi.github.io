@@ -368,12 +368,24 @@ function onPosition(pos){
    state.speedKmh=Math.max(0,Math.min(160,previous+Math.max(-maxChange,Math.min(maxChange,smoothed-previous))));
    state.gpsSpeedSamples=Math.min(20,(state.gpsSpeedSamples||0)+1);
 
-   // 위치 이동량은 속도 표시값과 분리해 누적합니다.
-   // 짧은 간격의 GPS 샘플도 유효하면 주행거리에 반영합니다.
-   const minMove=Math.max(0.5,Math.min(2.0,accuracy*0.25));
-   if(plausible && meters>=minMove){
-    state.distanceM+=meters;
-    if(state.speedKmh>TARIFF.slowLimitKmh)addMeterProgress(meters,new Date(now));
+   // 주행거리는 GPS 속도×경과시간을 우선 사용합니다.
+   // Tesla 브라우저처럼 coords.speed는 정상인데 좌표 변화량이 작거나
+   // 튀는 환경에서 거리 누적이 멈추는 문제를 방지합니다.
+   const reportedMps=Number.isFinite(c.speed)&&c.speed>0?c.speed:null;
+   const speedDistance=(reportedMps!==null && reportedMps<=44.44)
+     ? reportedMps*dt : 0;
+   const minMove=Math.max(0.25,Math.min(1.0,accuracy*0.10));
+   let distanceDelta=0;
+   if(speedDistance>=minMove){
+    distanceDelta=speedDistance;
+   }else if(plausible && meters>=minMove){
+    distanceDelta=meters;
+   }
+   if(distanceDelta>0){
+    state.distanceM+=distanceDelta;
+    if(state.speedKmh>TARIFF.slowLimitKmh){
+     addMeterProgress(distanceDelta,new Date(now));
+    }
    }
    state.lastFix=current;
   }
