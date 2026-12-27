@@ -163,7 +163,7 @@ body{background:#080d0b}
 <body>
 <div class="app" id="app">
  <header class="header">
-  <div class="brand"><span class="brand-mark">TX</span><span>BUSAN TAXI METER <span style="color:#68777a;font-weight:400">/ 개인용 미터 시뮬레이터</span></span></div>
+  <div class="brand"><span class="brand-mark">TX</span><span>BUSAN TAXI METER <span style="color:#68777a;font-weight:400">/ 개인용 미터 시뮬레이터</span> <span style="color:#35d49a;font-weight:800;letter-spacing:.04em">V6</span></span></div>
   <div class="header-right">
    <span class="chip" id="clock">--:--:--</span>
    <span class="chip warn" id="gpsBadge">GPS 대기</span>
@@ -333,55 +333,49 @@ function onPosition(pos){
   setMessage("GPS 정확도가 낮습니다 · "+Math.round(accuracy)+"m");
   return;
  }
- const current={lat:c.latitude,lon:c.longitude,time:now};
+ const reportedMps=Number.isFinite(c.speed)&&c.speed>=0&&c.speed<=55?c.speed:null;
+ const current={lat:c.latitude,lon:c.longitude,time:now,speedMps:reportedMps};
  if(!state.lastFix){
   state.lastFix=current;
-  state.speedKmh=Number.isFinite(c.speed)&&c.speed>0?Math.min(160,c.speed*3.6):0;
-  state.gpsSpeedSamples=0;
+  state.speedKmh=reportedMps!==null?Math.min(160,reportedMps*3.6):0;
  }else{
   const dt=(now-state.lastFix.time)/1000;
-  // 1초 미만 GPS 업데이트도 버리지 않고 이전 유효 위치와 합산합니다.
-  if(dt<0.2){
+  if(dt<=0){
    state.gpsAvailable=true;
    state.lastGpsAt=Date.now();
-   setMessage("GPS 수신 중 · 다음 위치 데이터 대기");
    draw();
    return;
   }
-  if(dt>15){
-   // 긴 공백 이후에는 과도한 직선거리 누적을 막기 위해 새 기준점으로 재설정합니다.
+  // 60초를 초과한 GPS 공백은 누적하지 않고 새 기준점으로 재설정합니다.
+  if(dt>60){
    state.lastFix=current;
-   state.speedKmh=Number.isFinite(c.speed)&&c.speed>0?Math.min(160,c.speed*3.6):0;
-   state.gpsSpeedSamples=0;
+   state.speedKmh=reportedMps!==null?Math.min(160,reportedMps*3.6):0;
   }else{
    const meters=haversine(state.lastFix.lat,state.lastFix.lon,current.lat,current.lon);
-   const derived=meters/dt*3.6;
-   const plausible=Number.isFinite(derived)&&derived<=160;
-   // 브라우저가 제공하는 GPS 속도(m/s)를 우선 사용하고, 없으면 좌표 기반 속도로 대체합니다.
-   const reported=Number.isFinite(c.speed)&&c.speed>=0?c.speed*3.6:null;
-   let target=(reported!==null&&reported>0.5)?reported:(plausible?derived:0);
-   target=Math.max(0,Math.min(160,target));
+   const derivedMps=meters/dt;
+   const derivedValid=Number.isFinite(derivedMps)&&derivedMps<=44.44;
+   let targetMps=reportedMps!==null&&reportedMps>0.15?reportedMps:(derivedValid?derivedMps:0);
+   targetMps=Math.max(0,Math.min(44.44,targetMps));
    const previous=state.speedKmh||0;
-   const alpha=(state.gpsSpeedSamples||0)===0?0.75:0.55;
-   const smoothed=previous+(target-previous)*alpha;
-   const maxChange=35;
+   const targetKmh=targetMps*3.6;
+   const alpha=state.gpsSpeedSamples===0?0.85:0.65;
+   const smoothed=previous+(targetKmh-previous)*alpha;
+   const maxChange=Math.max(35,dt*12);
    state.speedKmh=Math.max(0,Math.min(160,previous+Math.max(-maxChange,Math.min(maxChange,smoothed-previous))));
-   state.gpsSpeedSamples=Math.min(20,(state.gpsSpeedSamples||0)+1);
+   state.gpsSpeedSamples=Math.min(30,(state.gpsSpeedSamples||0)+1);
 
-   // 주행거리는 GPS 속도×경과시간을 우선 사용합니다.
-   // Tesla 브라우저처럼 coords.speed는 정상인데 좌표 변화량이 작거나
-   // 튀는 환경에서 거리 누적이 멈추는 문제를 방지합니다.
-   const reportedMps=Number.isFinite(c.speed)&&c.speed>0?c.speed:null;
-   const speedDistance=(reportedMps!==null && reportedMps<=44.44)
-     ? reportedMps*dt : 0;
-   const minMove=Math.max(0.25,Math.min(1.0,accuracy*0.10));
+   // V6: 주행거리는 좌표 변화량 필터와 분리해 GPS 속도 적분으로 누적합니다.
+   // 양쪽 샘플의 속도가 있으면 사다리꼴 적분, 없으면 좌표 기반 거리를 사용합니다.
    let distanceDelta=0;
-   if(speedDistance>=minMove){
-    distanceDelta=speedDistance;
-   }else if(plausible && meters>=minMove){
+   const prevMps=state.lastFix.speedMps;
+   if(reportedMps!==null && reportedMps>0.15){
+    const avgMps=(prevMps!==null && prevMps>0.15)?(prevMps+reportedMps)/2:reportedMps;
+    distanceDelta=avgMps*dt;
+   }else if(derivedValid && meters>=0.5){
     distanceDelta=meters;
    }
-   if(distanceDelta>0){
+   // 한 번의 위치 샘플로 비현실적인 거리가 추가되는 것을 방지합니다.
+   if(Number.isFinite(distanceDelta)&&distanceDelta>0&&distanceDelta<=44.44*dt){
     state.distanceM+=distanceDelta;
     if(state.speedKmh>TARIFF.slowLimitKmh){
      addMeterProgress(distanceDelta,new Date(now));
@@ -393,7 +387,7 @@ function onPosition(pos){
  state.gpsAvailable=true;
  state.gpsEverFixed=true;
  state.lastGpsAt=Date.now();
- setMessage("GPS 정상 · 정확도 "+Math.round(accuracy)+"m · 속도 "+state.speedKmh.toFixed(1)+"km/h");
+ setMessage("GPS 정상 · 정확도 "+Math.round(accuracy)+"m · 속도 "+state.speedKmh.toFixed(1)+"km/h · V6 거리 적분");
  draw();
 }
 function onGpsError(err){
