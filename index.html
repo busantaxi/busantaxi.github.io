@@ -317,7 +317,7 @@ function startGps(){
  if(!("geolocation" in navigator)){state.gpsAvailable=false;setMessage("이 브라우저는 GPS를 지원하지 않아 시간요금 모드로 운행합니다.");return}
  try{
   state.watchId=navigator.geolocation.watchPosition(onPosition,onGpsError,{
-   enableHighAccuracy:true,maximumAge:0,timeout:20000
+   enableHighAccuracy:true,maximumAge:1000,timeout:10000
   });
  }catch(err){
   state.gpsAvailable=false;state.speedKmh=0;
@@ -326,52 +326,66 @@ function startGps(){
 }
 function onPosition(pos){
  if(!state.running)return;
- const c=pos.coords||{}, now=Number(pos.timestamp)||Date.now();
- const lat=Number(c.latitude), lon=Number(c.longitude), accuracy=Number(c.accuracy);
- if(!Number.isFinite(lat)||!Number.isFinite(lon)){
-  setMessage("GPS 위치 좌표가 유효하지 않습니다.");return;
+ const c=pos.coords;
+ const now=Number.isFinite(pos.timestamp)?pos.timestamp:Date.now();
+ const accuracy=Number.isFinite(c.accuracy)?c.accuracy:999;
+ if(accuracy>60){
+  setMessage("GPS 정확도가 낮습니다 · "+Math.round(accuracy)+"m");
+  return;
  }
- // Tesla 브라우저는 accuracy가 스마트폰보다 크게 보고될 수 있어
- // 기존 60m 단일 차단 대신 120m 초과만 제외하고, 속도는 별도로 검증합니다.
- if(Number.isFinite(accuracy)&&accuracy>120){
-  setMessage("GPS 수신 중 · 정확도 "+Math.round(accuracy)+"m (신호 개선 대기)");
-  state.gpsAvailable=true;state.lastGpsAt=Date.now();draw();return;
- }
- const current={lat,lon,time:now,accuracy:Number.isFinite(accuracy)?accuracy:50};
- if(state.lastFix){
+ const current={lat:c.latitude,lon:c.longitude,time:now};
+ if(!state.lastFix){
+  state.lastFix=current;
+  state.speedKmh=Number.isFinite(c.speed)&&c.speed>0?Math.min(160,c.speed*3.6):0;
+  state.gpsSpeedSamples=0;
+ }else{
   const dt=(now-state.lastFix.time)/1000;
-  const meters=haversine(state.lastFix.lat,state.lastFix.lon,current.lat,current.lon);
-  if(dt>=0.5&&dt<=15&&meters<=250){
+  // 1초 미만 GPS 업데이트도 버리지 않고 이전 유효 위치와 합산합니다.
+  if(dt<0.2){
+   state.gpsAvailable=true;
+   state.lastGpsAt=Date.now();
+   setMessage("GPS 수신 중 · 다음 위치 데이터 대기");
+   draw();
+   return;
+  }
+  if(dt>15){
+   // 긴 공백 이후에는 과도한 직선거리 누적을 막기 위해 새 기준점으로 재설정합니다.
+   state.lastFix=current;
+   state.speedKmh=Number.isFinite(c.speed)&&c.speed>0?Math.min(160,c.speed*3.6):0;
+   state.gpsSpeedSamples=0;
+  }else{
+   const meters=haversine(state.lastFix.lat,state.lastFix.lon,current.lat,current.lon);
    const derived=meters/dt*3.6;
-   const nativeSpeed=Number(c.speed);
-   // 브라우저가 유효한 양수 속도를 주면 우선 사용하고,
-   // null/0이면 연속 GPS 좌표의 거리÷시간으로 보완합니다.
-   let measured=Number.isFinite(nativeSpeed)&&nativeSpeed>0.3?nativeSpeed*3.6:derived;
-   if(Number.isFinite(measured)&&measured<=160){
-    const noiseFloor=Math.max(2,(current.accuracy+state.lastFix.accuracy)*0.08);
-    if(meters<=noiseFloor && !(Number.isFinite(nativeSpeed)&&nativeSpeed>0.3)) measured=0;
-    const previous=state.speedKmh||0;
-    const alpha=state.gpsSpeedSamples===0?1:0.45;
-    const target=previous+(measured-previous)*alpha;
-    const maxChange=25;
-    state.speedKmh=Math.max(0,Math.min(160,previous+Math.max(-maxChange,Math.min(maxChange,target-previous))));
-    state.gpsSpeedSamples=Math.min(20,(state.gpsSpeedSamples||0)+1);
-    // GPS 정확도가 충분한 연속 fix에서만 실제 주행거리를 누적합니다.
-    if((current.accuracy<=50)&&meters>noiseFloor) {
-     state.distanceM+=meters;
-     if(state.speedKmh>TARIFF.slowLimitKmh)addMeterProgress(meters,new Date(now));
-    }
+   const plausible=Number.isFinite(derived)&&derived<=160;
+   // 브라우저가 제공하는 GPS 속도(m/s)를 우선 사용하고, 없으면 좌표 기반 속도로 대체합니다.
+   const reported=Number.isFinite(c.speed)&&c.speed>=0?c.speed*3.6:null;
+   let target=(reported!==null&&reported>0.5)?reported:(plausible?derived:0);
+   target=Math.max(0,Math.min(160,target));
+   const previous=state.speedKmh||0;
+   const alpha=(state.gpsSpeedSamples||0)===0?0.75:0.55;
+   const smoothed=previous+(target-previous)*alpha;
+   const maxChange=35;
+   state.speedKmh=Math.max(0,Math.min(160,previous+Math.max(-maxChange,Math.min(maxChange,smoothed-previous))));
+   state.gpsSpeedSamples=Math.min(20,(state.gpsSpeedSamples||0)+1);
+
+   // 위치 이동량은 속도 표시값과 분리해 누적합니다.
+   // 짧은 간격의 GPS 샘플도 유효하면 주행거리에 반영합니다.
+   const minMove=Math.max(0.5,Math.min(2.0,accuracy*0.25));
+   if(plausible && meters>=minMove){
+    state.distanceM+=meters;
+    if(state.speedKmh>TARIFF.slowLimitKmh)addMeterProgress(meters,new Date(now));
    }
-  }else if(dt>15){
-   state.speedKmh=0;state.gpsSpeedSamples=0;
+   state.lastFix=current;
   }
  }
- state.lastFix=current;state.gpsAvailable=true;state.gpsEverFixed=true;state.lastGpsAt=Date.now();
- setMessage("GPS 위치 수신 중 · 정확도 "+Math.round(current.accuracy)+"m · "+(state.speedKmh.toFixed(1))+"km/h");
+ state.gpsAvailable=true;
+ state.gpsEverFixed=true;
+ state.lastGpsAt=Date.now();
+ setMessage("GPS 정상 · 정확도 "+Math.round(accuracy)+"m · 속도 "+state.speedKmh.toFixed(1)+"km/h");
  draw();
 }
 function onGpsError(err){
- state.gpsAvailable=false;state.speedKmh=0;state.lastFix=null;state.gpsSpeedSamples=0;
+ state.gpsAvailable=false;state.speedKmh=0;state.lastFix=null;state.gpsSpeedSamples=0;state.gpsSpeedSamples=0;
  const reason=err&&err.code===1?"위치 권한이 거부됨":err&&err.code===2?"GPS 위치를 확인할 수 없음":"GPS 응답 시간 초과";
  setMessage(reason+" · 시간요금 모드로 계속 계산합니다.");
  draw();
